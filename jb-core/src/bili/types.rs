@@ -281,17 +281,17 @@ pub struct DurlInfo {
 #[derive(Debug, Deserialize)]
 pub struct SupportFormat {
     /// flags, attribute & 1: 支持 HDR, attribute & 2: 支持 Dolby Vision, attribute & 4: 支持高帧率
-    pub attribute: i32,
+    pub attribute: Option<i32>,
     /// 画质 id
     pub quality: i32,
     /// 旧版描述, "高清 720P"
-    pub description: String,
+    pub description: Option<String>,
     /// 新版描述, 如 "720P 准高清"
     pub new_description: String,
     /// 短描述, 如 "720P"
     pub display_desc: String,
     /// 是否有预览
-    pub has_preview: bool,
+    pub has_preview: Option<bool>,
     /// 格式, "mp4", "flv480", "flv720", "flv", "hdflv2"
     pub format: String,
     /// 支持的编码格式
