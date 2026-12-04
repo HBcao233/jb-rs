@@ -27,7 +27,7 @@ pub async fn crawler_bili(input: &str, options: &Options) {
     let b23_re = Regex::new(r"(?:https?://)?b23\.tv\\?/([0-9a-zA-Z]{7,7})").unwrap();
     let bangumi_re =
         Regex::new(r"(?:(?:https?://)?bilibili\.com/bangumi/play/)?ep(\d{1,10})").unwrap();
-    let bangumi_b23_re = Regex::new(r"(?:https?://)?b23\.tv\\?/(ep\d{1,10})").unwrap();
+    let bangumi_b23_re = Regex::new(r"(?:https?://)?(?:b23\.tv|bili2233\.cn)\\?/(ep\d{1,10})").unwrap();
 
     if let Some(caps) = bangumi_b23_re.captures(&text) {
         let (_, [ep]) = caps.extract();
