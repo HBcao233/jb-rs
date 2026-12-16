@@ -1,24 +1,24 @@
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::exit;
 
 use indicatif::BinaryBytes;
-use jb_core::bili::types::{self, BiliId, Episode, PlayurlInfo, SectionEpisode, SupportFormat};
+use jb_core::bili::types::{
+    self, BiliError, BiliId, Episode, PlayurlInfo, SectionEpisode, SupportFormat,
+};
 use jb_core::bili::{
     fetch_bangumi_info, fetch_bangumi_playurl, fetch_bili_info, fetch_playurl, is_pcdn, parse_desc,
 };
 use regex::{Regex, regex};
 use tokio::fs;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use url::Url;
 
 use crate::curl::{get_client, stream_download};
 use crate::ffmpeg::FFmpeg;
-use crate::{
-    BLUE, CYAN, GREEN, NC, Options, RED, YELLOW, align_left, padding_left, terminal_width,
-};
+use crate::{BLUE, CYAN, GREEN, NC, Options, RED, align_left, padding_left, terminal_width};
 
-pub async fn crawler_bili(input: &str, options: &Options) {
+pub async fn crawler_bili(input: &str, options: &Options) -> Result<bool, i32> {
     let mut text = input.to_string();
     let re = Regex::new(
         r"(?:(?:https?://)?bilibili\.com/video/)?(av\d{2,16}|(?:BV|bv)[0-9a-zA-Z]{8,12})",
@@ -27,7 +27,8 @@ pub async fn crawler_bili(input: &str, options: &Options) {
     let b23_re = Regex::new(r"(?:https?://)?b23\.tv\\?/([0-9a-zA-Z]{7,7})").unwrap();
     let bangumi_re =
         Regex::new(r"(?:(?:https?://)?bilibili\.com/bangumi/play/)?ep(\d{1,10})").unwrap();
-    let bangumi_b23_re = Regex::new(r"(?:https?://)?(?:b23\.tv|bili2233\.cn)\\?/(ep\d{1,10})").unwrap();
+    let bangumi_b23_re =
+        Regex::new(r"(?:https?://)?(?:b23\.tv|bili2233\.cn)\\?/(ep\d{1,10})").unwrap();
 
     if let Some(caps) = bangumi_b23_re.captures(&text) {
         let (_, [ep]) = caps.extract();
@@ -35,6 +36,7 @@ pub async fn crawler_bili(input: &str, options: &Options) {
     } else if let Some(caps) = b23_re.captures(&text) {
         let (_, [b23_id]) = caps.extract();
         info!("b23.tv: {b23_id}");
+
         if b23_id.starts_with("ep") {
             text = b23_id.to_string();
         } else {
@@ -45,7 +47,7 @@ pub async fn crawler_bili(input: &str, options: &Options) {
                 Err(e) => {
                     error!("failed to request b23.tv: {e}");
                     eprintln!("{RED}error{NC}: failed to parse bilibili short link.");
-                    exit(400);
+                    return Err(400);
                 }
             };
             if let Some(location) = response
@@ -56,7 +58,7 @@ pub async fn crawler_bili(input: &str, options: &Options) {
                 text = location.to_string();
             } else {
                 eprintln!("{RED}error{NC}: failed to parse bilibili short link.");
-                exit(400);
+                return Err(400);
             }
         }
     }
@@ -64,215 +66,262 @@ pub async fn crawler_bili(input: &str, options: &Options) {
     if let Some(caps) = re.captures(&text) {
         let (_, [id]) = caps.extract();
         info!("bilibili video id: {id}");
-        let bili_id = if id.starts_with("av") {
-            let id = id.strip_prefix("av").unwrap();
-            BiliId::AV(id.parse().unwrap())
+        let bili_id = if let Some(aid) = id.strip_prefix("av") {
+            BiliId::from_aid(aid.parse().unwrap())
         } else {
-            BiliId::BV(id.to_string())
+            BiliId::from_bvid(id)
         };
-
-        let Some((aid, bvid)) = bili_id.to_raw() else {
+        let Some(bili_id) = bili_id else {
             eprintln!("{RED}error{NC}: Invalid avid/bvid: {id}");
             exit(400);
         };
-        if let Err(e) = parse_bili(aid, &bvid, options).await {
-            eprintln!("{RED}error{NC}: failed to get bilibili video (bvid: {bvid}): {e}");
+
+        if let Err(e) = BiliCrawler::new(bili_id, options).crawl_video().await {
+            eprintln!("{RED}error{NC}: failed to get bilibili video (input: `{id}`): {e}");
             exit(500);
         }
-        exit(0);
+
+        return Ok(true);
     }
 
     if let Some(caps) = bangumi_re.captures(&text) {
         let (_, [id]) = caps.extract();
         info!("bilibili bangumi ep_id: {id}");
         let ep_id = id.parse().unwrap();
-        if let Err(e) = parse_bangumi(ep_id, options).await {
+        if let Err(e) = BiliCrawler::new(BiliId::from_raw(0, ""), options)
+            .crawl_bangumi(ep_id)
+            .await
+        {
             eprintln!("{RED}error{NC}: failed to get bilibili bangumi (ep_id: {ep_id}): {e}");
             exit(500);
         }
-        exit(0);
+
+        return Ok(true);
     }
+
+    Ok(false)
 }
 
-async fn parse_bili(
-    aid: u64,
-    bvid: &str,
-    options: &Options,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let cache_dir = crate::home_dir().unwrap_or(PathBuf::from(".")).join("bili");
-    fs::create_dir_all(&cache_dir).await?;
-
-    let client = get_client().build()?;
-
-    let types::BiliInfo {
-        title,
-        desc_v2,
-        pic,
-        pages,
-        ..
-    } = fetch_bili_info(&client, aid, bvid, &options.cookies, &cache_dir).await?;
-    println!();
-    println!(" {CYAN}{}{NC}  哔哩哔哩 Bilibili", align_left("Site:", 13));
-    println!(" {CYAN}{}{NC}  {}", align_left("BVid:", 13), bvid);
-    println!(" {CYAN}{}{NC}  {}", align_left("Title:", 13), title);
-    let desc = match desc_v2 {
-        Some(d) => parse_desc(&d),
-        None => String::new(),
-    };
-    let desc = desc.trim();
-    if desc.contains('\n') {
-        println!(" {CYAN}Description:{NC}\n {}", padding_left(desc, 1));
-    } else {
-        println!(" {CYAN}{}{NC}  {}", align_left("Description:", 13), desc);
-    }
-
-    let p = 1;
-    let mut page = None;
-    // if info.pages.len() > 2 {}
-    for pa in pages {
-        if pa.page == p {
-            page = Some(pa);
-            break;
-        }
-    }
-    let types::Page { cid, part, .. } = page.unwrap_or_else(|| {
-        eprintln!("{RED}error{NC}: no video with page=`{p}` found.");
-        exit(1)
-    });
-
-    let playurl =
-        fetch_playurl(&client, aid, bvid, cid, None, &options.cookies, &cache_dir).await?;
-
-    let referer = format!("https://www.bilibili.com/video/{}/", bvid);
-    let headers = vec![("referer", referer)];
-    let mut target = title.to_string();
-    if p > 1 {
-        target.push_str(" P");
-        target.push_str(&p.to_string());
-        target.push(' ');
-        target.push_str(&part);
-    }
-    target = match crate::utils::sanitize_file_stem(&target) {
-        Some(target) => target,
-        None => format!("{bvid}_{cid}"),
-    };
-
-    do_playurl(&client, playurl, &target, options, &headers).await?;
-
-    if !options.info {
-        let pic_path = format!("{target}_pic.jpg");
-        println!(" {GREEN}Downloading{NC} {pic_path}");
-        match stream_download(&client, &pic, &pic_path, &headers).await {
-            Ok(_) => {}
-            Err(e) => {
-                eprintln!("{RED}error{NC}: {e}");
-                exit(1);
-            }
-        }
-    }
-
-    Ok(())
+struct BiliCrawler {
+    bili_id: BiliId,
+    options: Options,
+    client: wreq::Client,
+    cache_dir: PathBuf,
+    headers: Vec<(&'static str, String)>,
 }
 
-async fn do_playurl(
-    client: &wreq::Client,
-    playurl: PlayurlInfo,
-    target: &str,
-    options: &Options,
-    headers: &[(&str, String)],
-) -> Result<(), Box<dyn std::error::Error>> {
-    let quality = playurl.quality.unwrap();
-    let support_formats = playurl.support_formats.unwrap();
+impl BiliCrawler {
+    pub fn new(bili_id: BiliId, options: &Options) -> Self {
+        let client = get_client()
+            .build()
+            .expect("failed to create the http client");
+        let cache_dir = crate::home_dir().unwrap_or(PathBuf::from(".")).join("bili");
+        let referer = format!("https://www.bilibili.com/video/{}/", bili_id.bvid());
+        let headers = vec![("referer", referer)];
 
-    let mut videos = Vec::new();
-    let mut audios = Vec::new();
-    let re = regex!(r"https://[^/]*akamaized\.net");
-    const HW_CDN: &str = "https://upos-sz-mirrorcos.bilivideo.com";
+        Self {
+            bili_id,
+            options: options.clone(),
+            client,
+            cache_dir,
+            headers,
+        }
+    }
 
-    if let Some(ref da) = playurl.dash {
-        let duration = da.duration;
-
-        for v in da.video.iter() {
-            if v.mime_type == "video/mp4" {
-                let mut urls = Vec::with_capacity(1 + v.backup_url.len());
-                urls.push(re.replace(&v.base_url, HW_CDN));
-                urls.extend(v.backup_url.iter().map(|u| re.replace(u, HW_CDN)));
-                videos.push(Video {
-                    id: v.id,
-                    size: v.bandwidth as u64 * duration as u64 / 8,
-                    urls,
-                    codecs: Some(&v.codecs),
-                    codecid: Some(v.codecid),
-                });
-            }
+    pub async fn crawl_video(self) -> Result<(), BiliError> {
+        let types::BiliInfo {
+            title,
+            desc_v2,
+            pic,
+            pages,
+            ..
+        } = fetch_bili_info(
+            &self.client,
+            self.bili_id.clone(),
+            &self.options.cookies,
+            &self.cache_dir,
+        )
+        .await?;
+        println!();
+        println!(" {CYAN}{}{NC}  哔哩哔哩 Bilibili", align_left("Site:", 13));
+        println!(
+            " {CYAN}{}{NC}  {}",
+            align_left("BVid:", 13),
+            self.bili_id.bvid()
+        );
+        println!(" {CYAN}{}{NC}  {}", align_left("Title:", 13), title);
+        let desc = match desc_v2 {
+            Some(d) => parse_desc(&d),
+            None => String::new(),
+        };
+        let desc = desc.trim();
+        if desc.contains('\n') {
+            println!(" {CYAN}Description:{NC}\n {}", padding_left(desc, 1));
+        } else {
+            println!(" {CYAN}{}{NC}  {}", align_left("Description:", 13), desc);
         }
 
-        if let Some(ref au) = da.audio {
-            for v in au.iter() {
-                if v.mime_type == "audio/mp4" {
-                    let mut urls = Vec::with_capacity(1 + v.backup_url.len());
+        let p = 1;
+        let mut page = None;
+        // if info.pages.len() > 2 {}
+        for pa in pages {
+            if pa.page == p {
+                page = Some(pa);
+                break;
+            }
+        }
+        let types::Page { cid, part, .. } = page.unwrap_or_else(|| {
+            eprintln!("{RED}error{NC}: no video with page=`{p}` found.");
+            exit(1)
+        });
 
-                    urls.push(re.replace(&v.base_url, HW_CDN));
-                    urls.extend(v.backup_url.iter().map(|u| re.replace(u, HW_CDN)));
-                    audios.push(Audio {
-                        id: v.id,
-                        size: v.bandwidth as u64 * duration as u64 / 8,
-                        urls,
-                    });
+        let playurl = fetch_playurl(
+            &self.client,
+            self.bili_id.clone(),
+            cid,
+            None,
+            &self.options.cookies,
+            &self.cache_dir,
+        )
+        .await?;
+
+        let mut target = title.to_string();
+        if p > 1 {
+            target.push_str(" P");
+            target.push_str(&p.to_string());
+            target.push(' ');
+            target.push_str(&part);
+        }
+        target = match crate::utils::sanitize_file_stem(&target) {
+            Some(target) => target,
+            None => format!("{}_{}", self.bili_id.bvid(), cid),
+        };
+
+        self.do_playurl(playurl, &target).await?;
+
+        if !self.options.info_only && !self.options.video_only && !self.options.audio_only {
+            let pic_path = format!("{target}_pic.jpg");
+            println!(" {GREEN}Downloading{NC} {pic_path}");
+            match stream_download(&self.client, &pic, &pic_path, &self.headers).await {
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("{RED}error{NC}: {e}");
+                    exit(1);
                 }
             }
         }
+
+        Ok(())
     }
 
-    if let Some(ref durl) = playurl.durl {
-        let types::DurlInfo {
-            url,
-            backup_url,
-            size,
-        } = durl.iter().next().unwrap();
-        let mut urls = Vec::with_capacity(1 + backup_url.as_ref().map(|b| b.len()).unwrap_or(0));
+    pub async fn crawl_bangumi(mut self, ep_id: u64) -> Result<(), BiliError> {
+        fs::create_dir_all(&self.cache_dir).await?;
 
-        urls.push(re.replace(url, HW_CDN));
+        let types::BangumiInfo {
+            media_id,
+            season_title,
+            episodes,
+            section,
+            ..
+        } = fetch_bangumi_info(&self.client, ep_id, &self.options.cookies, &self.cache_dir).await?;
 
-        if let Some(backup) = backup_url {
-            urls.extend(backup.iter().map(|u| re.replace(u, HW_CDN)));
+        println!();
+        println!(" {CYAN}{}{NC}  哔哩哔哩 Bilibili", align_left("Site:", 15));
+        println!(" {CYAN}{}{NC}  {}", align_left("media_id:", 15), media_id);
+        println!(
+            " {CYAN}{}{NC}  {}",
+            align_left("Season Title:", 15),
+            season_title
+        );
+
+        let (ep, previous, next) =
+            if let Some((episode, previous, next)) = find_episode(&episodes, ep_id) {
+                (Ep::from(episode), previous, next)
+            } else if let Some(ref sections) = section {
+                let mut t = None;
+                for sec in sections.iter() {
+                    if let Some(ep) = find_section_episode(&sec.episodes, ep_id) {
+                        t = Some(ep);
+                    }
+                }
+
+                if let Some((ep, prev, next)) = t
+                    && let Ok(ok) = ep.try_into()
+                {
+                    (ok, prev, next)
+                } else {
+                    eprintln!("{RED}error{NC}: episode {ep_id} not found");
+                    return Ok(());
+                }
+            } else {
+                eprintln!("{RED}error{NC}: episode {ep_id} not found");
+                return Ok(());
+            };
+
+        println!(" {CYAN}{}{NC}  ep{}", align_left("Episode ID:", 15), ep_id);
+        println!(
+            " {CYAN}{}{NC}  {}",
+            align_left("Episode Title:", 15),
+            ep.show_title
+        );
+        if let Some(prev) = previous {
+            println!(
+                " {CYAN}{}{NC}  {}",
+                align_left("Previous episode:", 15),
+                prev
+            );
+        }
+        if let Some(ne) = next {
+            println!(" {CYAN}{}{NC}  {}", align_left("Next episode:", 15), ne);
         }
 
-        videos.push(Video {
-            id: quality,
-            size: *size as u64,
-            urls,
-            codecs: None,
-            codecid: None,
-        });
+        let cid = ep.cid;
+        let playurl = fetch_bangumi_playurl(
+            &self.client,
+            ep_id,
+            ep.aid,
+            ep.bvid,
+            cid,
+            &self.options.cookies,
+            &self.cache_dir,
+        )
+        .await?;
+
+        let referer = format!("https://www.bilibili.com/bangumi/play/{}", ep_id);
+        self.headers = vec![("referer", referer)];
+        let mut target = format!("{season_title} {}", ep.show_title);
+        target = match crate::utils::sanitize_file_stem(&target) {
+            Some(target) => target,
+            None => format!("ep{ep_id}_{cid}"),
+        };
+
+        self.do_playurl(playurl, &target).await?;
+
+        Ok(())
     }
 
-    if videos.is_empty() {
-        eprintln!("{RED}error{NC}: no stream information was parsed.");
-        exit(500);
-    };
-    videos.sort_by(|a, b| {
-        // id 降序, codecid 升序
-        b.id.cmp(&a.id).then_with(|| a.codecid.cmp(&b.codecid))
-    });
+    async fn do_playurl(&self, playurl: PlayurlInfo, target: &str) -> Result<(), BiliError> {
+        let support_formats = playurl.support_formats.as_ref().unwrap();
 
-    let width = terminal_width().unwrap_or(59) as usize;
+        let (videos, audios) = parse_streams(&playurl);
 
-    let pad = if width >= 80 { "     " } else { "   " };
+        let width = terminal_width().unwrap_or(59) as usize;
 
-    let audio = audios.into_iter().max_by_key(|x| x.id);
+        let pad = if width >= 80 { "     " } else { "   " };
 
-    if options.info {
-        println!(" {CYAN}Videos:{NC}");
+        let audio = audios.into_iter().max_by_key(|x| x.id);
 
-        for format in support_formats {
-            let video = videos.iter().find(|v| v.id == format.quality);
-            print_stream(pad, (&format).into(), video, audio.as_ref());
+        if self.options.info_only {
+            println!(" {CYAN}Videos:{NC}");
+
+            for format in support_formats {
+                let video = videos.iter().find(|v| v.id == format.quality);
+                print_stream(pad, (&*format).into(), video, audio.as_ref());
+            }
+
+            return Ok(());
         }
-
-        exit(0);
-    } else {
-        let video = if let Some(ref expected_quality) = options.quality {
+        let video = if let Some(ref expected_quality) = self.options.quality {
             find_expected_quality_video(&videos, expected_quality)
                 .into_iter()
                 .min_by_key(|v| v.codecid)
@@ -282,7 +331,7 @@ async fn do_playurl(
         .unwrap_or_else(|| {
             eprintln!(
                 "{RED}error{NC}: no video with quality=`{}` found.",
-                options.quality.as_ref().unwrap()
+                self.options.quality.as_ref().unwrap()
             );
             exit(400);
         });
@@ -308,232 +357,144 @@ async fn do_playurl(
         print_stream(pad, format, Some(video), audio.as_ref());
 
         let name = format!("{target}.mp4");
+        let video_name = format!(
+            "{target}_video_{}{}.mp4",
+            video.id,
+            if let Some(c) = video.codecid {
+                format!("-{c}")
+            } else {
+                String::new()
+            }
+        );
 
-        if !fs::try_exists(&name).await? {
-            let video_name = format!(
-                "{target}_video_{}{}.mp4",
-                video.id,
-                if let Some(c) = video.codecid {
-                    format!("-{c}")
-                } else {
-                    String::new()
-                }
-            );
+        let check = if self.options.audio_only {
+            if let Some(au) = &audio {
+                Cow::Owned(PathBuf::from(format!("{target}_audio_{}.mp4", au.id)))
+            } else {
+                error!("option --audio-only be setted, but there is no audio stream found.");
+                exit(1);
+            }
+        } else if self.options.video_only {
+            Cow::Borrowed(Path::new(&video_name))
+        } else {
+            Cow::Borrowed(Path::new(&name))
+        };
 
-            let mut urls = video.urls.iter();
-            let mut i = 0;
-            loop {
-                let url = match urls.next() {
-                    Some(url) => {
-                        let u = Url::parse(url).unwrap();
-                        let host = u.host_str().unwrap();
-                        if !options.allow_pcdn && is_pcdn(host) {
-                            continue;
-                        }
+        if fs::try_exists(check).await? {
+            println!(" {GREEN}Downloaded.{NC}");
+            return Ok(());
+        }
 
-                        info!("CDN: {}", host);
-                        println!(
-                            " {GREEN}Downloading{NC} {video_name}{}",
-                            if i == 0 {
-                                String::new()
-                            } else {
-                                format!(" Retry {i}")
-                            }
-                        );
-                        url
-                    }
-                    None => {
-                        eprintln!("{RED}error{NC}: download failed");
-                        exit(1);
-                    }
-                };
-                match stream_download(client, url, &video_name, headers).await {
-                    Ok(_) => {
-                        break;
-                    }
-                    Err(e) => {
-                        eprintln!("{YELLOW}warn{NC}: download try {i} failed: {e}");
-                    }
-                }
-                i += 1;
+        let download_video = !self.options.audio_only;
+        let download_audio = !self.options.video_only;
+        let download_both = download_video && download_audio;
+
+        if download_video {
+            self.download_stream(&video.urls, &video_name).await;
+        }
+        if self.options.video_only {
+            println!(" {GREEN}Download successful{NC}");
+            return Ok(());
+        }
+
+        println!();
+        if let Some(au) = audio {
+            let audio_name = format!("{target}_audio_{}.mp4", au.id);
+
+            if download_audio {
+                self.download_stream(&au.urls, &audio_name).await;
             }
 
-            println!();
-            if let Some(au) = audio {
-                let audio_name = format!("{target}_audio_{}.mp4", au.id);
-
-                let mut urls = au.urls.iter();
-                let mut i = 0;
-                loop {
-                    let url = match urls.next() {
-                        Some(url) => {
-                            let u = Url::parse(url).unwrap();
-                            let host = u.host_str().unwrap();
-                            if !options.allow_pcdn && is_pcdn(host) {
-                                continue;
-                            }
-
-                            info!("CDN: {}", host);
-                            println!(
-                                " {GREEN}Downloading{NC} {audio_name}{}",
-                                if i == 0 {
-                                    String::new()
-                                } else {
-                                    format!(" Retry {i}")
-                                }
-                            );
-                            url
-                        }
-                        None => {
-                            eprintln!("{RED}error{NC}: download failed.");
-                            exit(1);
-                        }
-                    };
-                    match stream_download(client, url, &audio_name, headers).await {
-                        Ok(_) => {
-                            break;
-                        }
-                        Err(e) => {
-                            eprintln!("{YELLOW}warn{NC}: download try {i} failed: {e}");
-                        }
-                    }
-                    i += 1;
-                }
-
+            if download_both {
                 println!(" {GREEN}Merging{NC} {name}");
-                match FFmpeg::new()
-                    .arg("-i")
-                    .arg(&audio_name)
-                    .arg("-i")
-                    .arg(&video_name)
-                    .args(["-c:a", "copy", "-c:v", "copy", "-y"])
-                    .arg(&name)
-                    .run()
-                    .await
-                {
-                    Ok(status) => {
-                        if !status.success() {
-                            eprintln!(
-                                "{RED}error{NC}: ffmpeg exited with status: {:?}",
-                                status.code()
-                            );
-                            exit(1);
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("{RED}error{NC}: merging video and audio failed: {e}");
-                        exit(1);
-                    }
+                if let Err(e) = self.merge_streams(&video_name, &audio_name, &name).await {
+                    eprintln!("{RED}error{NC}: {e}");
+                    exit(1);
                 }
 
-                if !options.keep_temps {
+                if !self.options.keep_temps {
                     fs::remove_file(video_name).await?;
                     fs::remove_file(audio_name).await?;
                 }
+            }
+        } else if download_both {
+            if self.options.keep_temps {
+                fs::copy(video_name, name).await?;
             } else {
-                if options.keep_temps {
-                    fs::copy(video_name, name).await?;
-                } else {
-                    fs::rename(video_name, name).await?;
+                fs::rename(video_name, name).await?;
+            }
+        }
+
+        println!(" {GREEN}Download successful{NC}");
+        Ok(())
+    }
+
+    async fn download_stream<'a>(&self, urls: &[Cow<'a, str>], file_name: &str) {
+        let mut urls = urls.iter();
+        let mut i = 0;
+        loop {
+            let url = match urls.next() {
+                Some(url) => {
+                    let u = Url::parse(url).unwrap();
+                    let host = u.host_str().unwrap();
+                    if !self.options.allow_pcdn && is_pcdn(host) {
+                        continue;
+                    }
+
+                    info!("CDN: {}", host);
+                    println!(
+                        " {GREEN}Downloading{NC} {file_name}{}",
+                        if i == 0 {
+                            String::new()
+                        } else {
+                            format!(" Retry {i}")
+                        }
+                    );
+                    url
+                }
+                None => {
+                    eprintln!("{RED}error{NC}: download failed");
+                    exit(1);
+                }
+            };
+            match stream_download(&self.client, url, &file_name, &self.headers).await {
+                Ok(_) => {
+                    break;
+                }
+                Err(e) => {
+                    warn!("download try {i} failed: {e}");
                 }
             }
-
-            println!(" {GREEN}Download successful{NC}")
-        } else {
-            println!(" {GREEN}Downloaded.{NC}")
+            i += 1;
         }
     }
 
-    Ok(())
-}
-
-async fn parse_bangumi(ep_id: u64, options: &Options) -> Result<(), Box<dyn std::error::Error>> {
-    let cache_dir = crate::home_dir().unwrap_or(PathBuf::from(".")).join("bili");
-    fs::create_dir_all(&cache_dir).await?;
-
-    let client = get_client().build()?;
-
-    let types::BangumiInfo {
-        media_id,
-        season_title,
-        episodes,
-        section,
-        ..
-    } = fetch_bangumi_info(&client, ep_id, &options.cookies, &cache_dir).await?;
-
-    println!();
-    println!(" {CYAN}{}{NC}  哔哩哔哩 Bilibili", align_left("Site:", 15));
-    println!(" {CYAN}{}{NC}  {}", align_left("media_id:", 15), media_id);
-    println!(
-        " {CYAN}{}{NC}  {}",
-        align_left("Season Title:", 15),
-        season_title
-    );
-
-    let (ep, previous, next) =
-        if let Some((episode, previous, next)) = find_episode(&episodes, ep_id) {
-            (Ep::from(episode), previous, next)
-        } else if let Some(ref sections) = section {
-            let mut t = None;
-            for sec in sections.iter() {
-                if let Some(ep) = find_section_episode(&sec.episodes, ep_id) {
-                    t = Some(ep);
+    async fn merge_streams(
+        &self,
+        video_name: &str,
+        audio_name: &str,
+        name: &str,
+    ) -> Result<(), String> {
+        match FFmpeg::new()
+            .arg("-i")
+            .arg(&audio_name)
+            .arg("-i")
+            .arg(&video_name)
+            .args(["-c:a", "copy", "-c:v", "copy", "-y"])
+            .arg(&name)
+            .run()
+            .await
+        {
+            Ok(status) => {
+                if !status.success() {
+                    Err(format!("ffmpeg exited with status: {:?}", status.code()))
+                } else {
+                    Ok(())
                 }
             }
-
-            if let Some((ep, prev, next)) = t
-                && let Ok(ok) = ep.try_into()
-            {
-                (ok, prev, next)
-            } else {
-                eprintln!("{RED}error{NC}: episode {ep_id} not found");
-                return Ok(());
-            }
-        } else {
-            eprintln!("{RED}error{NC}: episode {ep_id} not found");
-            return Ok(());
-        };
-
-    println!(" {CYAN}{}{NC}  ep{}", align_left("Episode ID:", 15), ep_id);
-    println!(
-        " {CYAN}{}{NC}  {}",
-        align_left("Episode Title:", 15),
-        ep.show_title
-    );
-    if let Some(prev) = previous {
-        println!(
-            " {CYAN}{}{NC}  {}",
-            align_left("Previous episode:", 15),
-            prev
-        );
+            Err(e) => Err(format!("merging video and audio failed: {e}")),
+        }
     }
-    if let Some(ne) = next {
-        println!(" {CYAN}{}{NC}  {}", align_left("Next episode:", 15), ne);
-    }
-
-    let cid = ep.cid;
-    let playurl = fetch_bangumi_playurl(
-        &client,
-        ep_id,
-        ep.aid,
-        ep.bvid,
-        cid,
-        &options.cookies,
-        &cache_dir,
-    )
-    .await?;
-
-    let referer = format!("https://www.bilibili.com/bangumi/play/{}", ep_id);
-    let headers = vec![("referer", referer)];
-    let mut target = format!("{season_title} {}", ep.show_title);
-    target = match crate::utils::sanitize_file_stem(&target) {
-        Some(target) => target,
-        None => format!("ep{ep_id}_{cid}"),
-    };
-
-    do_playurl(&client, playurl, &target, options, &headers).await?;
-
-    Ok(())
 }
 
 fn find_episode(
@@ -645,6 +606,84 @@ impl<'a> From<&'a SupportFormat> for Format<'a> {
             new_description: &x.new_description,
         }
     }
+}
+
+fn parse_streams<'a>(playurl: &'a PlayurlInfo) -> (Vec<Video<'a>>, Vec<Audio<'a>>) {
+    const HW_CDN: &str = "https://upos-sz-mirrorcos.bilivideo.com";
+
+    let quality = playurl.quality.unwrap();
+    let mut videos = Vec::new();
+    let mut audios = Vec::new();
+    let re = regex!(r"https://[^/]*akamaized\.net");
+
+    if let Some(ref da) = playurl.dash {
+        let duration = da.duration;
+
+        for v in da.video.iter() {
+            if v.mime_type == "video/mp4" {
+                let mut urls = Vec::with_capacity(1 + v.backup_url.len());
+                urls.push(re.replace(&v.base_url, HW_CDN));
+                urls.extend(v.backup_url.iter().map(|u| re.replace(u, HW_CDN)));
+                videos.push(Video {
+                    id: v.id,
+                    size: v.bandwidth as u64 * duration as u64 / 8,
+                    urls,
+                    codecs: Some(&v.codecs),
+                    codecid: Some(v.codecid),
+                });
+            }
+        }
+
+        if let Some(ref au) = da.audio {
+            for v in au.iter() {
+                if v.mime_type == "audio/mp4" {
+                    let mut urls = Vec::with_capacity(1 + v.backup_url.len());
+
+                    urls.push(re.replace(&v.base_url, HW_CDN));
+                    urls.extend(v.backup_url.iter().map(|u| re.replace(u, HW_CDN)));
+                    audios.push(Audio {
+                        id: v.id,
+                        size: v.bandwidth as u64 * duration as u64 / 8,
+                        urls,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(ref durl) = playurl.durl {
+        let types::DurlInfo {
+            url,
+            backup_url,
+            size,
+        } = durl.iter().next().unwrap();
+        let mut urls = Vec::with_capacity(1 + backup_url.as_ref().map(|b| b.len()).unwrap_or(0));
+
+        urls.push(re.replace(url, HW_CDN));
+
+        if let Some(backup) = backup_url {
+            urls.extend(backup.iter().map(|u| re.replace(u, HW_CDN)));
+        }
+
+        videos.push(Video {
+            id: quality,
+            size: *size as u64,
+            urls,
+            codecs: None,
+            codecid: None,
+        });
+    }
+
+    if videos.is_empty() {
+        eprintln!("{RED}error{NC}: no stream information was parsed.");
+        exit(500);
+    };
+    videos.sort_by(|a, b| {
+        // id 降序, codecid 升序
+        b.id.cmp(&a.id).then_with(|| a.codecid.cmp(&b.codecid))
+    });
+
+    (videos, audios)
 }
 
 fn print_stream<'a>(pad: &str, format: Format<'a>, video: Option<&Video>, audio: Option<&Audio>) {

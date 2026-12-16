@@ -36,20 +36,41 @@ pub(super) struct WbiImg {
 
 /// av2bv bv2av 包装
 #[derive(Clone)]
-pub enum BiliId {
-    /// avid
-    AV(u64),
-    /// bvid 以 BV1 开头
-    BV(String),
+pub struct BiliId {
+    aid: u64,
+    bvid: String,
 }
 
 impl BiliId {
-    /// 获取 aid, bvid
-    pub fn to_raw(&self) -> Option<(u64, String)> {
-        match self {
-            Self::AV(aid) => Some((*aid, av2bv(*aid)?)),
-            Self::BV(bvid) => Some((bv2av(bvid)?, bvid.to_string())),
+    pub fn from_aid(aid: u64) -> Option<Self> {
+        Some(Self {
+            aid,
+            bvid: av2bv(aid)?,
+        })
+    }
+
+    pub fn from_bvid(bvid: &str) -> Option<Self> {
+        Some(Self {
+            aid: bv2av(bvid)?,
+            bvid: bvid.to_string(),
+        })
+    }
+
+    pub fn from_raw(aid: u64, bvid: &str) -> Self {
+        Self {
+            aid,
+            bvid: bvid.to_string(),
         }
+    }
+
+    #[inline]
+    pub fn aid(&self) -> u64 {
+        self.aid
+    }
+
+    #[inline]
+    pub fn bvid(&self) -> &str {
+        &self.bvid
     }
 }
 

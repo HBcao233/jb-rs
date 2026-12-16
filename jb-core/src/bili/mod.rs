@@ -16,7 +16,7 @@ use wreq::header::{HeaderMap, HeaderName, HeaderValue, InvalidHeaderValue};
 use wreq::{Client, StatusCode};
 
 use self::types::{
-    BangumiInfo, BiliDetail, BiliError, BiliInfo, BiliResult, DescItem, FingerResult,
+    BangumiInfo, BiliDetail, BiliError, BiliId, BiliInfo, BiliResult, DescItem, FingerResult,
     GaiaValidateData, GaiaValidateResult, GaiaVgateResult, NavResult, PlayurlInfo, QN, VgateData,
     WbiImg,
 };
@@ -315,8 +315,7 @@ where
 /// 获取 Bilibili 视频详细信息. 需要 wbi 签名. bilibili 网页版播放器使用的 api.
 pub async fn fetch_bili_detail<K, V>(
     client: &Client,
-    aid: u64,
-    bvid: &str,
+    bili_id: BiliId,
     grisk_id: Option<&str>,
     cookies: &[(K, V)],
     cache_path: &Path,
@@ -327,7 +326,7 @@ where
 {
     const DETAIL_HOST: &str = "https://api.bilibili.com/x/web-interface/wbi/view/detail";
 
-    let cache_file = cache_path.join(format!("{bvid}.json"));
+    let cache_file = cache_path.join(format!("{}.json", bili_id.bvid()));
     let cache: Option<BiliDetail> = match fs::read_to_string(&cache_file).await {
         Ok(text) => match serde_json::from_str(&text) {
             Ok(value) => Some(value),
@@ -343,7 +342,7 @@ where
         res
     } else {
         let mut query = vec![
-            ("aid", aid.to_string()),
+            ("aid", bili_id.aid().to_string()),
             ("need_view", String::from("1")),
             ("isGaiaAvoided", String::from("false")),
             ("web_location", String::from("1315873")),
@@ -364,7 +363,7 @@ where
         ));
         query.push(("dm_img_inter", random_dm_img_inter()));
 
-        let referer = format!("https://www.bilibili.com/video/{}/", bvid);
+        let referer = format!("https://www.bilibili.com/video/{}/", bili_id.bvid());
         let headers = [("referer", referer)];
 
         fetch(
@@ -385,8 +384,7 @@ where
 /// 获取 Bilibili 视频信息. 需要 wbi 签名
 pub async fn fetch_bili_view<K, V>(
     client: &Client,
-    aid: u64,
-    bvid: &str,
+    bili_id: BiliId,
     grisk_id: Option<&str>,
     cookies: &[(K, V)],
     cache_path: &Path,
@@ -397,7 +395,7 @@ where
 {
     const VIEW_HOST: &str = "https://api.bilibili.com/x/web-interface/wbi/view";
 
-    let cache_file = cache_path.join(format!("{bvid}.json"));
+    let cache_file = cache_path.join(format!("{}.json", bili_id.bvid()));
     let cache: Option<BiliInfo> = match fs::read_to_string(&cache_file).await {
         Ok(text) => match serde_json::from_str(&text) {
             Ok(value) => Some(value),
@@ -413,7 +411,7 @@ where
         res
     } else {
         let mut query = vec![
-            ("aid", aid.to_string()),
+            ("aid", bili_id.aid().to_string()),
             ("isGaiaAvoided", String::from("false")),
             ("web_location", String::from("1315873")),
         ];
@@ -433,7 +431,7 @@ where
         ));
         query.push(("dm_img_inter", random_dm_img_inter()));
 
-        let referer = format!("https://www.bilibili.com/video/{}/", bvid);
+        let referer = format!("https://www.bilibili.com/video/{}/", bili_id.bvid());
         let headers = [("referer", referer)];
 
         fetch(
@@ -454,8 +452,7 @@ where
 /// 获取 Bilibili 视频信息. 无需 wbi 签名. 该 api 不会检查视频的地区限制
 pub async fn fetch_bili_info<K, V>(
     client: &Client,
-    aid: u64,
-    bvid: &str,
+    bili_id: BiliId,
     cookies: &[(K, V)],
     cache_path: &Path,
 ) -> Result<BiliInfo, BiliError>
@@ -465,7 +462,7 @@ where
 {
     const PLAYER_VIEW_HOST: &str = "https://api.bilibili.com/x/player/view";
 
-    let cache_file = cache_path.join(format!("{bvid}.json"));
+    let cache_file = cache_path.join(format!("{}.json", bili_id.bvid()));
     let cache: Option<BiliInfo> = match fs::read_to_string(&cache_file).await {
         Ok(text) => match serde_json::from_str(&text) {
             Ok(value) => Some(value),
@@ -480,8 +477,8 @@ where
         info!("Using cached json: {}", cache_file.display());
         res
     } else {
-        let mut query = vec![("aid", aid.to_string())];
-        let referer = format!("https://www.bilibili.com/video/{}/", bvid);
+        let mut query = vec![("aid", bili_id.aid().to_string())];
+        let referer = format!("https://www.bilibili.com/video/{}/", bili_id.bvid());
         let headers = [("referer", referer)];
 
         fetch(
@@ -519,8 +516,7 @@ pub fn parse_desc(desc: &[DescItem]) -> String {
 /// 获取视频播放流
 pub async fn fetch_playurl<K, V>(
     client: &Client,
-    aid: u64,
-    bvid: &str,
+    bili_id: BiliId,
     cid: i64,
     grisk_id: Option<&str>,
     cookies: &[(K, V)],
@@ -532,11 +528,11 @@ where
 {
     const PLAYURL_HOST: &str = "https://api.bilibili.com/x/player/wbi/playurl";
 
-    let cache_file = cache_path.join(format!("{bvid}_playurl.json"));
+    let cache_file = cache_path.join(format!("{}_playurl.json", bili_id.bvid()));
 
     let mut query = vec![
-        ("avid", aid.to_string()),
-        ("bvid", bvid.to_string()),
+        ("avid", bili_id.aid().to_string()),
+        ("bvid", bili_id.bvid().to_string()),
         ("cid", cid.to_string()),
         ("qn", QN.to_string()),
         ("fnver", "0".to_string()),
@@ -556,7 +552,7 @@ where
     ];
     query.extend(random_dm());
 
-    let referer = format!("https://www.bilibili.com/video/{}/", bvid);
+    let referer = format!("https://www.bilibili.com/video/{}/", bili_id.bvid());
     let headers = [("referer", referer)];
     let res: PlayurlInfo = fetch(
         client,

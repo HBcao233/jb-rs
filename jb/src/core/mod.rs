@@ -1,5 +1,6 @@
 pub mod curl;
 pub mod ffmpeg;
+pub mod options;
 
 use unicode_width::UnicodeWidthStr;
 
